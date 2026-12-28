@@ -34,7 +34,8 @@ public:
     // Creates client `clientName` with port "in". On failure, `error` says why
     // (most often a kernel before 6.5 or an alsa-lib before 1.2.10).
     bool open(const std::string& clientName, std::string& error);
-    // Subscribes a sender, given as ALSA names it ("luvie:inst1", "136:0").
+    // Subscribes a sender, given as "client:port" by name or number ("luvie:inst1",
+    // "136:0").
     bool connectFrom(const std::string& source, std::string& error);
     // "client:port" of the input, for messages.
     std::string address() const;

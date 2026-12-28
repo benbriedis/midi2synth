@@ -46,10 +46,39 @@ bool AlsaUmpInput::open(const std::string& clientName, std::string& error)
     return true;
 }
 
+namespace {
+
+// "client:port", where alsa-lib's own parser takes the client by name or number but
+// the port only by number, reading a name as port 0. So a port given by name
+// ("luvie:inst1") is looked up here, among the named client's ports.
+bool resolve(snd_seq_t* seq, const std::string& name, snd_seq_addr_t& addr)
+{
+    const auto colon = name.rfind(':');
+    if (colon == std::string::npos || colon + 1 == name.size())
+        return snd_seq_parse_address(seq, &addr, name.c_str()) >= 0;
+    const std::string port = name.substr(colon + 1);
+    if (port.find_first_not_of("0123456789") == std::string::npos)
+        return snd_seq_parse_address(seq, &addr, name.c_str()) >= 0;
+    if (snd_seq_parse_address(seq, &addr, (name.substr(0, colon) + ":0").c_str()) < 0) return false;
+
+    snd_seq_port_info_t* info;
+    snd_seq_port_info_alloca(&info);
+    snd_seq_port_info_set_client(info, addr.client);
+    snd_seq_port_info_set_port(info, -1);
+    while (snd_seq_query_next_port(seq, info) >= 0)
+        if (port == snd_seq_port_info_get_name(info)) {
+            addr.port = uint8_t(snd_seq_port_info_get_port(info));
+            return true;
+        }
+    return false;
+}
+
+} // namespace
+
 bool AlsaUmpInput::connectFrom(const std::string& source, std::string& error)
 {
     snd_seq_addr_t addr;
-    if (snd_seq_parse_address(seq_, &addr, source.c_str()) < 0) {
+    if (!resolve(seq_, source, addr)) {
         error = "no ALSA port " + source;
         return false;
     }
