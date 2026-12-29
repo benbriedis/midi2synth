@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=midi2synth
+GenericName=MIDI 2.0 test synth
+Comment=A simple synth that plays MIDI 2.0 notes at their exact pitch
+Exec=midi2synth
+TryExec=midi2synth
+Terminal=false
+Categories=AudioVideo;Audio;Midi;
+# It has no window, so it stays out of desktop menus; session managers such as
+# RaySession still list it, from X-NSM-Capable.
+NoDisplay=true
+X-NSM-Capable=true

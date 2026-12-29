@@ -10,8 +10,12 @@
 //     (pipewire-jack 1.4 or later); jack2 has no such port type.
 //   - an ALSA sequencer MIDI 2.0 port (Linux 6.5+, alsa-lib 1.2.10+), for senders
 //     outside JACK, e.g. a Luvie "Native MIDI 2" port.
+//
+// Under a Non Session Manager (RaySession and others) it takes its client name from
+// the session and leaves its audio unconnected, for the session to connect.
 
 #include "alsaUmpInput.hpp"
+#include "nsmClient.hpp"
 #include "synth.hpp"
 
 #include <jack/jack.h>
@@ -23,8 +27,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <semaphore.h>
+#include <cerrno>
+#include <poll.h>
 #include <string>
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -33,8 +40,9 @@ constexpr const char* kUmpPortType = "32 bit raw UMP";
 
 // Hands what the synth hears from the audio thread to the main thread, which
 // prints it. Single producer, single consumer, fixed size: the audio thread only
-// copies into a slot and posts a semaphore. When full, events are counted and
-// dropped rather than waited for.
+// copies into a slot and writes an eventfd, which never blocks. When full, events
+// are counted and dropped rather than waited for. The main thread polls fd(), along
+// with the session manager's socket.
 class EventLog : public SynthListener {
 public:
     void onEvent(const SynthEvent& e) override {
@@ -42,11 +50,12 @@ public:
         if (head - tail_.load(std::memory_order_acquire) >= kSize) { dropped_.fetch_add(1); return; }
         slots_[head % kSize] = e;
         head_.store(head + 1, std::memory_order_release);
-        sem_post(&ready_);
+        wake();
     }
-    // Main thread. Waits for events, or for wake() at shutdown.
-    bool wait() { while (sem_wait(&ready_) != 0) {} return true; }
-    void wake() { sem_post(&ready_); }
+    int  fd() const { return fd_; }
+    // Also for signals and JACK going away: write() is async-signal-safe.
+    void wake() { const uint64_t one = 1; if (write(fd_, &one, sizeof one) < 0) {} }
+    void clearWake() { uint64_t n; if (read(fd_, &n, sizeof n) < 0) {} }
     template <class F> void drain(F f) {
         unsigned tail = tail_.load(std::memory_order_relaxed);
         while (tail != head_.load(std::memory_order_acquire)) {
@@ -55,14 +64,14 @@ public:
         }
     }
     unsigned takeDropped() { return dropped_.exchange(0); }
-    EventLog()  { sem_init(&ready_, 0, 0); }
-    ~EventLog() { sem_destroy(&ready_); }
+    EventLog()  { fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); }
+    ~EventLog() { close(fd_); }
 
 private:
     static constexpr unsigned kSize = 1024;
     SynthEvent slots_[kSize];
     std::atomic<unsigned> head_{0}, tail_{0}, dropped_{0};
-    sem_t ready_;
+    int fd_ = -1;
 };
 
 // Packets from the ALSA input, on their way to the audio thread. Single producer
@@ -170,7 +179,7 @@ void onShutdown(void*)
 void onSignal(int)
 {
     quit = true;
-    eventLog.wake();   // sem_post is async-signal-safe
+    eventLog.wake();
 }
 
 const char* noteName(double pitch, char* buf, size_t len)
@@ -220,77 +229,70 @@ void usage(const char* exe)
         "\n"
         "A MIDI 2.0 synth for JACK. Plays each note at its exact pitch, from the\n"
         "Note On's Pitch 7.9 attribute when it has one. Takes MIDI 2.0 from a JACK\n"
-        "UMP port (PipeWire's JACK) and from an ALSA sequencer MIDI 2.0 port.\n"
+        "UMP port (PipeWire's JACK), or an ALSA sequencer MIDI 2.0 port, or both.\n"
         "\n"
-        "  -n, --name NAME       JACK and ALSA client name (default midi2synth)\n"
+        "  -n, --name NAME       client name (default midi2synth); the ALSA client\n"
+        "                        adds \" (Native)\"\n"
+        "  -p, --ports WHICH     the MIDI input: jack (default), native (ALSA) or both.\n"
+        "                        PipeWire shows ALSA ports in the JACK graph too, so\n"
+        "                        both lists the input twice\n"
         "  -c, --connect PORT    connect JACK port PORT to the JACK input; may be\n"
         "                        repeated (e.g. -c luvie:inst1, a Luvie \"Jack MIDI 2\" port)\n"
         "  -s, --alsa-connect P  connect ALSA port P to the ALSA input; may be repeated\n"
         "                        (e.g. -s luvie:inst1, a Luvie \"Native MIDI 2\" port)\n"
-        "      --no-alsa         no ALSA input\n"
         "      --no-auto-connect leave the audio outputs unconnected\n"
         "  -q, --quiet           don't print the notes received\n"
-        "  -h, --help            this text\n",
+        "  -h, --help            this text\n"
+        "\n"
+        "Under a Non Session Manager (e.g. RaySession) the client name comes from the\n"
+        "session, and the audio outputs are left for the session to connect.\n",
         exe);
 }
 
-} // namespace
 
-int main(int argc, char** argv)
-{
+struct Options {
     std::string name = "midi2synth";
     std::vector<std::string> sources, alsaSources;
-    bool autoConnect = true, quiet = false, useAlsa = true;
+    bool autoConnect = true, quiet = false;
+    bool jackIn = true, alsaIn = false;   // --ports
+};
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        auto next = [&]() -> const char* {
-            if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); }
-            return argv[++i];
-        };
-        if (a == "-n" || a == "--name")           name = next();
-        else if (a == "-c" || a == "--connect")   sources.push_back(next());
-        else if (a == "-s" || a == "--alsa-connect") alsaSources.push_back(next());
-        else if (a == "--no-alsa")                useAlsa = false;
-        else if (a == "--no-auto-connect")        autoConnect = false;
-        else if (a == "-q" || a == "--quiet")     quiet = true;
-        else if (a == "-h" || a == "--help")      { usage(argv[0]); return 0; }
-        else { std::fprintf(stderr, "unknown option %s\n\n", a.c_str()); usage(argv[0]); return 2; }
-    }
+AlsaUmpInput alsa;
+bool         alsaOk  = false;
+bool         running = false;
+Synth*       synth   = nullptr;
 
+// Opens the clients and starts playing. "" on success, or what went wrong.
+std::string startEngine(const std::string& name, const Options& o)
+{
     jack_status_t status;
     app.client = jack_client_open(name.c_str(), JackNoStartServer, &status);
-    if (!app.client) {
-        std::fprintf(stderr, "Could not connect to JACK (is PipeWire running?)\n");
-        return 1;
-    }
-    // The ALSA input first, so a JACK without UMP ports (jack2) can fall back to it.
-    AlsaUmpInput alsa;
-    bool alsaOk = false;
-    if (useAlsa) {
+    if (!app.client) return "could not connect to JACK (is PipeWire running?)";
+    // The ALSA client is named for its system, so that in a JACK patchbay, where
+    // PipeWire's MIDI bridge shows it too, it is clear which block is which.
+    if (o.alsaIn) {
         std::string err;
-        alsaOk = alsa.open(name, err);
+        alsaOk = alsa.open(name + " (Native)", err);
         if (!alsaOk) std::fprintf(stderr, "No ALSA MIDI 2.0 input: %s\n", err.c_str());
-        for (const auto& src : alsaSources)
+        for (const auto& src : o.alsaSources)
             if (alsaOk && !alsa.connectFrom(src, err)) std::fprintf(stderr, "%s\n", err.c_str());
-    }
+    } else if (!o.alsaSources.empty())
+        std::fprintf(stderr, "ALSA connections ignored: no ALSA input (see --ports)\n");
 
-    app.in = jack_port_register(app.client, "in", kUmpPortType, JackPortIsInput, 0);
-    if (!app.in) {
-        std::fprintf(stderr, "Could not create a JACK MIDI 2.0 (\"%s\") port. That needs "
-                             "PipeWire's JACK (pipewire-jack 1.4+); jack2 cannot make one.\n",
-                     kUmpPortType);
-        if (!alsaOk) {
-            jack_client_close(app.client);
-            return 1;
-        }
+    if (o.jackIn) {
+        app.in = jack_port_register(app.client, "in", kUmpPortType, JackPortIsInput, 0);
+        if (!app.in)
+            std::fprintf(stderr, "Could not create a JACK MIDI 2.0 (\"%s\") port. That needs "
+                                 "PipeWire's JACK (pipewire-jack 1.4+); jack2 cannot make one. "
+                                 "--ports native takes MIDI from ALSA instead.\n", kUmpPortType);
     }
+    if (!app.in && !alsaOk) return "no MIDI 2.0 input could be made";
     app.outL = jack_port_register(app.client, "out_L", JACK_DEFAULT_AUDIO_TYPE, JackPortIsOutput, 0);
     app.outR = jack_port_register(app.client, "out_R", JACK_DEFAULT_AUDIO_TYPE, JackPortIsOutput, 0);
 
-    Synth synth(jack_get_sample_rate(app.client));
-    if (!quiet) synth.setListener(&eventLog);
-    app.synth = &synth;
+    synth = new Synth(jack_get_sample_rate(app.client));
+    if (!o.quiet) synth->setListener(&eventLog);
+    app.synth = synth;
 
     if (alsaOk)
         alsa.start([](const uint32_t* words, int n) {
@@ -299,20 +301,14 @@ int main(int argc, char** argv)
 
     jack_set_process_callback(app.client, process, nullptr);
     jack_on_shutdown(app.client, onShutdown, nullptr);
-    std::signal(SIGINT, onSignal);
-    std::signal(SIGTERM, onSignal);
+    if (jack_activate(app.client) != 0) return "could not activate the JACK client";
+    running = true;
 
-    if (jack_activate(app.client) != 0) {
-        std::fprintf(stderr, "Could not activate the JACK client\n");
-        jack_client_close(app.client);
-        return 1;
-    }
-
-    const std::string inName = name + ":in";
-    for (const auto& src : sources)
+    const std::string inName = std::string(jack_get_client_name(app.client)) + ":in";
+    for (const auto& src : o.sources)
         if (!app.in || jack_connect(app.client, src.c_str(), jack_port_name(app.in)) != 0)
             std::fprintf(stderr, "Could not connect %s -> %s\n", src.c_str(), inName.c_str());
-    if (autoConnect) {
+    if (o.autoConnect) {
         if (const char** play = jack_get_ports(app.client, nullptr, JACK_DEFAULT_AUDIO_TYPE,
                                                JackPortIsPhysical | JackPortIsInput)) {
             if (play[0]) jack_connect(app.client, jack_port_name(app.outL), play[0]);
@@ -324,21 +320,88 @@ int main(int argc, char** argv)
     std::printf("%s ready at %u Hz. MIDI 2.0 in on", name.c_str(), jack_get_sample_rate(app.client));
     if (app.in) std::printf(" JACK %s", inName.c_str());
     if (app.in && alsaOk) std::printf(" and");
-    if (alsaOk) std::printf(" ALSA %s:in (%s)", name.c_str(), alsa.address().c_str());
-    std::printf(". Ctrl+C to quit.\n");
+    if (alsaOk) std::printf(" ALSA \"%s (Native)\":in (%s)", name.c_str(), alsa.address().c_str());
+    std::printf(".\n");
     std::fflush(stdout);
+    return "";
+}
 
-    // Woken by each event the synth reports, and by Ctrl+C or JACK going away.
-    while (!quit) {
-        eventLog.wait();
-        eventLog.drain(print);
-        if (unsigned d = eventLog.takeDropped()) std::printf("(%u events not shown)\n", d);
-        if (unsigned d = alsaDropped.exchange(0)) std::printf("(%u ALSA packets dropped: queue full)\n", d);
+} // namespace
+
+int main(int argc, char** argv)
+{
+    Options o;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> const char* {
+            if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); }
+            return argv[++i];
+        };
+        if (a == "-n" || a == "--name")           o.name = next();
+        else if (a == "-c" || a == "--connect")   o.sources.push_back(next());
+        else if (a == "-s" || a == "--alsa-connect") o.alsaSources.push_back(next());
+        else if (a == "-p" || a == "--ports") {
+            const std::string v = next();
+            if (v == "jack")        { o.jackIn = true;  o.alsaIn = false; }
+            else if (v == "native") { o.jackIn = false; o.alsaIn = true; }
+            else if (v == "both")   { o.jackIn = true;  o.alsaIn = true; }
+            else { std::fprintf(stderr, "--ports takes jack, native or both\n"); return 2; }
+        }
+        else if (a == "--no-auto-connect")        o.autoConnect = false;
+        else if (a == "-q" || a == "--quiet")     o.quiet = true;
+        else if (a == "-h" || a == "--help")      { usage(argv[0]); return 0; }
+        else { std::fprintf(stderr, "unknown option %s\n\n", a.c_str()); usage(argv[0]); return 2; }
+    }
+    std::signal(SIGINT, onSignal);
+    std::signal(SIGTERM, onSignal);   // how a session manager ends its clients
+
+    // Under a session manager, nothing starts until it opens the session: the
+    // client name is the session's, and the session restores the connections.
+    NsmClient nsm;
+    const char* slash = std::strrchr(argv[0], '/');
+    const bool underNsm = nsm.announce(
+        "midi2synth", slash ? slash + 1 : argv[0],
+        [&](const std::string&, const std::string& clientId) -> std::string {
+            if (running) return "already open";
+            Options so = o;
+            so.autoConnect = false;
+            return startEngine(clientId, so);
+        },
+        [] { return std::string(); });   // nothing to save
+
+    if (!underNsm) {
+        const std::string err = startEngine(o.name, o);
+        if (!err.empty()) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            if (app.client) jack_client_close(app.client);
+            return 1;
+        }
+        std::printf("Ctrl+C to quit.\n");
         std::fflush(stdout);
     }
 
+    // Woken by each event the synth reports, by Ctrl+C or JACK going away, and
+    // (under NSM) by session messages.
+    pollfd fds[2] = {{eventLog.fd(), POLLIN, 0}, {nsm.fd(), POLLIN, 0}};
+    const nfds_t nfds = underNsm ? 2 : 1;
+    while (!quit) {
+        if (poll(fds, nfds, -1) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (underNsm && fds[1].revents) nsm.handle();
+        if (fds[0].revents) {
+            eventLog.clearWake();
+            eventLog.drain(print);
+            if (unsigned d = eventLog.takeDropped()) std::printf("(%u events not shown)\n", d);
+            if (unsigned d = alsaDropped.exchange(0)) std::printf("(%u ALSA packets dropped: queue full)\n", d);
+            std::fflush(stdout);
+        }
+    }
+
     alsa.stop();
-    jack_deactivate(app.client);
-    jack_client_close(app.client);
+    if (running) jack_deactivate(app.client);
+    if (app.client) jack_client_close(app.client);
+    delete synth;
     return 0;
 }
